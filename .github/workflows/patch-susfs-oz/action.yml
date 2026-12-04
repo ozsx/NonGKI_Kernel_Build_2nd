@@ -111,4 +111,9 @@ runs:
           done
           set_config "${config[$feature]}" "$state"
         done
+
+        if [[ "${SUSFS_OZ_UPTIME:-false}" == true ]]; then
+          set_config KSU_SUSFS_OZ_UPTIME_TEST y
+        fi
+
         echo '[+] SUSFS OZ patching completed.'

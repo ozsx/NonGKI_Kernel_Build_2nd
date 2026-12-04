@@ -1,0 +1,127 @@
+diff --git a/fs/proc/uptime.c b/fs/proc/uptime.c
+index 7981c4ffe787a6afb80ae5a3017cef39f744c984..b4257b805e638dfab02ae31a9c7691ee54c7ed32 100644
+--- a/fs/proc/uptime.c
++++ b/fs/proc/uptime.c
+@@ -6,6 +6,10 @@
+ #include <linux/time.h>
+ #include <linux/kernel_stat.h>
+ 
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++extern struct timespec64 fake_idle_offset;
++#endif
++
+ static int uptime_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct timespec uptime;
+@@ -19,6 +23,11 @@ static int uptime_proc_show(struct seq_file *m, void *v)
+ 		nsec += (__force u64) kcpustat_cpu(i).cpustat[CPUTIME_IDLE];
+ 
+ 	get_monotonic_boottime(&uptime);
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++	/* Add the synthetic idle offset in nanoseconds before conversion. */
++	nsec += (u64)fake_idle_offset.tv_sec * NSEC_PER_SEC +
++		fake_idle_offset.tv_nsec;
++#endif
+ 	idle.tv_sec = div_u64_rem(nsec, NSEC_PER_SEC, &rem);
+ 	idle.tv_nsec = rem;
+ 	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
+diff --git a/kernel/time/Kconfig b/kernel/time/Kconfig
+index 4008d9f95dd724de5fd898d6a6ffd34520563f86..0a627ad1138d23d5a28d5e56f5328029e25d223c 100644
+--- a/kernel/time/Kconfig
++++ b/kernel/time/Kconfig
+@@ -2,6 +2,16 @@
+ # Timer subsystem related configuration options
+ #
+ 
++config KSU_SUSFS_OZ_UPTIME_TEST
++	bool "Experimental SUSFS OZ boot-time clock test"
++	depends on KSU_SUSFS && PROC_FS
++	default n
++	help
++	  Set synthetic initial monotonic, raw and boottime clock values
++	  and an idle offset for laboratory testing. This changes global
++	  kernel clocks and may affect timers and suspend/resume.
++	  Do not enable for production. Say N if unsure.
++
+ # Options selectable by arch Kconfig
+ 
+ # Watchdog function for clocksources to detect instabilities
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+index ef0440514e60503b515b59c588199b56cd7edd04..c6ef14cf171bb1ba7c99467918147c3d820d84c0 100644
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -29,6 +29,11 @@
+ #include "ntp_internal.h"
+ #include "timekeeping_internal.h"
+ 
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++#include <linux/random.h>
++#include <linux/timex.h>
++#endif
++
+ #define TK_CLEAR_NTP		(1 << 0)
+ #define TK_MIRROR		(1 << 1)
+ #define TK_CLOCK_WAS_SET	(1 << 2)
+@@ -1531,6 +1536,11 @@ static bool suspend_timing_needed;
+ /* Flag for if there is a persistent clock on this platform */
+ static bool persistent_clock_exists;
+ 
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++/* Synthetic idle offset in seconds and nanoseconds, set once at boot. */
++struct timespec64 fake_idle_offset __read_mostly;
++#endif
++
+ /*
+  * timekeeping_init - Initializes the clocksource and common timekeeping values
+  */
+@@ -1540,6 +1550,9 @@ void __init timekeeping_init(void)
+ 	struct clocksource *clock;
+ 	unsigned long flags;
+ 	struct timespec64 now, boot, tmp;
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++	u32 rand_awake, rand_sleep, rand_mult;
++#endif
+ 
+ 	read_persistent_clock64(&now);
+ 	if (!timespec64_valid_strict(&now)) {
+@@ -1572,8 +1585,40 @@ void __init timekeeping_init(void)
+ 	if (boot.tv_sec == 0 && boot.tv_nsec == 0)
+ 		boot = tk_xtime(tk);
+ 
++#ifdef CONFIG_KSU_SUSFS_OZ_UPTIME_TEST
++	/*
++	 * Synthetic uptime, deep sleep and idle offsets for clock testing.
++	 * Generate the awake and sleep offsets once at boot, each in the
++	 * range [1 day, 8 days).
++	 */
++	rand_awake = ((get_random_u32() ^ (u32)random_get_entropy()) %
++		      (7 * 86400)) + 86400;
++	rand_sleep = ((get_random_u32() ^ (u32)(random_get_entropy() >> 16)) %
++		      (7 * 86400)) + 86400;
++
++	/* 1. Set the synthetic CLOCK_MONOTONIC awake-time offset. */
++	set_normalized_timespec64(&tmp, -(boot.tv_sec - (time64_t)rand_awake),
++				  -boot.tv_nsec);
++	tk_set_wall_to_mono(tk, tmp);
++
++	/* 2. Apply the same awake-time offset to CLOCK_MONOTONIC_RAW. */
++	tk->raw_sec = rand_awake;
++
++	/* 3. Add the synthetic deep-sleep offset to CLOCK_BOOTTIME. */
++	tk_update_sleep_time(tk, ns_to_ktime((u64)rand_sleep * NSEC_PER_SEC));
++
++	/*
++	 * 4. Precompute the idle offset once at boot.
++	 * Assume eight CPUs with 65% to 82% idle time. The multiplier
++	 * ranges from 520 to 656, or 5.20 to 6.56 times the awake time.
++	 */
++	rand_mult = 520 + (get_random_u32() % 137);
++	fake_idle_offset.tv_sec = ((u64)rand_awake * rand_mult) / 100;
++	fake_idle_offset.tv_nsec = get_random_u32() % NSEC_PER_SEC;
++#else
+ 	set_normalized_timespec64(&tmp, -boot.tv_sec, -boot.tv_nsec);
+ 	tk_set_wall_to_mono(tk, tmp);
++#endif
+ 
+ 	timekeeping_update(tk, TK_MIRROR | TK_CLOCK_WAS_SET);
+ 
