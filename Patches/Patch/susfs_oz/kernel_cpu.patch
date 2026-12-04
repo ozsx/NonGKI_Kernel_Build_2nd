@@ -1,0 +1,281 @@
+diff --git a/fs/susfs.c b/fs/susfs.c
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -12,6 +12,10 @@
+ #include <linux/stat.h>
+ #include <linux/uaccess.h>
+ #include <linux/version.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#include <linux/math64.h>
++#include <linux/spinlock.h>
++#endif
+ #include <linux/fdtable.h>
+ #include <linux/statfs.h>
+ #include <linux/random.h>
+@@ -1561,6 +1565,99 @@
+ 	kfree(buf);
+ }
+ #endif
++
++/* Optional CPUInfo reporting extension; never write CPUFreq policy or MIDR. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#define SUSFS_CPUINFO_MAX_KHZ 10000000U
++static DEFINE_SPINLOCK(susfs_cpuinfo_lock);
++static struct st_susfs_spoof_cpuinfo susfs_cpuinfo_profile;
++
++void susfs_set_spoof_cpuinfo(void __user **user_info)
++{
++	struct st_susfs_spoof_cpuinfo info = { 0 };
++	struct st_susfs_spoof_cpuinfo __user *up = *user_info;
++	unsigned long flags;
++	unsigned int i;
++
++	if (copy_from_user(&info, up, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out;
++	}
++	if ((info.enabled != 0 && info.enabled != 1) ||
++	    !memchr(info.hardware, '\0', sizeof(info.hardware))) {
++		info.err = -EINVAL;
++		goto out;
++	}
++	for (i = 0; i < sizeof(info.hardware) && info.hardware[i]; i++) {
++		if ((unsigned char)info.hardware[i] < 32 ||
++		    (unsigned char)info.hardware[i] > 126) {
++			info.err = -EINVAL;
++			goto out;
++		}
++	}
++	for (i = 0; i < SUSFS_CPUINFO_PROFILE_CPUS; i++) {
++		if ((info.implementer[i] != SUSFS_CPUINFO_KEEP && info.implementer[i] > 0xff) ||
++		    (info.part[i] != SUSFS_CPUINFO_KEEP && info.part[i] > 0xfff) ||
++		    info.max_khz[i] > SUSFS_CPUINFO_MAX_KHZ) {
++			info.err = -EINVAL;
++			goto out;
++		}
++	}
++	info.err = 0;
++	spin_lock_irqsave(&susfs_cpuinfo_lock, flags);
++	susfs_cpuinfo_profile = info;
++	spin_unlock_irqrestore(&susfs_cpuinfo_lock, flags);
++out:
++	if (copy_to_user(&up->err, &info.err, sizeof(info.err)))
++		SUSFS_LOGE("cpuinfo: status copy failed\n");
++}
++
++void susfs_cpuinfo_snapshot(struct st_susfs_spoof_cpuinfo *profile)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&susfs_cpuinfo_lock, flags);
++	*profile = susfs_cpuinfo_profile;
++	spin_unlock_irqrestore(&susfs_cpuinfo_lock, flags);
++	if (uid_eq(current_uid(), GLOBAL_ROOT_UID))
++		profile->enabled = 0;
++}
++
++unsigned int susfs_cpuinfo_implementer(const struct st_susfs_spoof_cpuinfo *profile,
++		unsigned int cpu, unsigned int real)
++{
++	if (!profile->enabled || cpu >= SUSFS_CPUINFO_PROFILE_CPUS ||
++	    profile->implementer[cpu] == SUSFS_CPUINFO_KEEP)
++		return real;
++	return profile->implementer[cpu];
++}
++
++unsigned int susfs_cpuinfo_part(const struct st_susfs_spoof_cpuinfo *profile,
++		unsigned int cpu, unsigned int real)
++{
++	if (!profile->enabled || cpu >= SUSFS_CPUINFO_PROFILE_CPUS ||
++	    profile->part[cpu] == SUSFS_CPUINFO_KEEP)
++		return real;
++	return profile->part[cpu];
++}
++
++unsigned int susfs_cpuinfo_freq(unsigned int cpu, unsigned int real,
++		unsigned int real_max)
++{
++	struct st_susfs_spoof_cpuinfo profile;
++	u64 scaled;
++	u32 max;
++
++	if (!real_max || cpu >= SUSFS_CPUINFO_PROFILE_CPUS)
++		return real;
++	susfs_cpuinfo_snapshot(&profile);
++	max = profile.max_khz[cpu];
++	if (!profile.enabled || !max)
++		return real;
++	scaled = div64_u64((u64)real * max, real_max);
++	return (unsigned int)min_t(u64, scaled, max);
++}
++#endif /* CONFIG_KSU_SUSFS_SPOOF_CPUINFO */
+ 
+ /* open_redirect */
+ #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+@@ -2422,6 +2519,11 @@
+ 	if (info->err) goto out_copy_to_user;
+ 	buf_ptr = info->enabled_features + copied_size;
+ #endif
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_CPUINFO\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
++	if (info->err) goto out_copy_to_user;
++	buf_ptr = info->enabled_features + copied_size;
++#endif
+ #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SUS_MAP\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
+ 	if (info->err) goto out_copy_to_user;
+diff --git a/include/linux/susfs.h b/include/linux/susfs.h
+--- a/include/linux/susfs.h
++++ b/include/linux/susfs.h
+@@ -131,6 +131,28 @@
+ };
+ #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+ 
++/* Optional CPUInfo reporting extension. Frequencies are in kHz. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#define SUSFS_CPUINFO_PROFILE_CPUS 8
++#define SUSFS_CPUINFO_KEEP 0xffffffffU
++struct st_susfs_spoof_cpuinfo {
++	char hardware[64];
++	__u32 implementer[SUSFS_CPUINFO_PROFILE_CPUS];
++	__u32 part[SUSFS_CPUINFO_PROFILE_CPUS];
++	__u32 max_khz[SUSFS_CPUINFO_PROFILE_CPUS];
++	__s32 enabled;
++	__s32 err;
++};
++void susfs_set_spoof_cpuinfo(void __user **user_info);
++void susfs_cpuinfo_snapshot(struct st_susfs_spoof_cpuinfo *profile);
++unsigned int susfs_cpuinfo_implementer(const struct st_susfs_spoof_cpuinfo *profile,
++		unsigned int cpu, unsigned int real);
++unsigned int susfs_cpuinfo_part(const struct st_susfs_spoof_cpuinfo *profile,
++		unsigned int cpu, unsigned int real);
++unsigned int susfs_cpuinfo_freq(unsigned int cpu, unsigned int real,
++		unsigned int real_max);
++#endif
++
+ /* open_redirect */
+ #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ struct st_susfs_open_redirect {
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -38,6 +38,7 @@
+ #define CMD_SUSFS_ENABLE_LOG 0x555a0
+ #define CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG 0x555b0
+ #define CMD_SUSFS_ADD_OPEN_REDIRECT 0x555c0
++#define CMD_SUSFS_SET_SPOOF_CPUINFO 0x60070
+ #define CMD_SUSFS_SHOW_VERSION 0x555e1
+ #define CMD_SUSFS_SHOW_ENABLED_FEATURES 0x555e2
+ #define CMD_SUSFS_SHOW_VARIANT 0x555e3
+diff --git a/arch/arm64/kernel/cpuinfo.c b/arch/arm64/kernel/cpuinfo.c
+--- a/arch/arm64/kernel/cpuinfo.c
++++ b/arch/arm64/kernel/cpuinfo.c
+@@ -35,6 +35,9 @@
+ #include <linux/smp.h>
+ #include <linux/delay.h>
+ #include <linux/of_fdt.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#include <linux/susfs.h>
++#endif
+ 
+ char* (*arch_read_hardware_id)(void);
+ EXPORT_SYMBOL(arch_read_hardware_id);
+@@ -168,18 +171,45 @@
+ 		}
+ 		seq_puts(m, "\n");
+ 
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++		{
++			struct st_susfs_spoof_cpuinfo profile;
++
++			susfs_cpuinfo_snapshot(&profile);
++			seq_printf(m, "CPU implementer\t: 0x%02x\n",
++				   susfs_cpuinfo_implementer(&profile, i, MIDR_IMPLEMENTOR(midr)));
++			seq_printf(m, "CPU architecture: 8\n");
++			seq_printf(m, "CPU variant\t: 0x%x\n", MIDR_VARIANT(midr));
++			seq_printf(m, "CPU part\t: 0x%03x\n",
++				   susfs_cpuinfo_part(&profile, i, MIDR_PARTNUM(midr)));
++		}
++#else
+ 		seq_printf(m, "CPU implementer\t: 0x%02x\n",
+ 			   MIDR_IMPLEMENTOR(midr));
+ 		seq_printf(m, "CPU architecture: 8\n");
+ 		seq_printf(m, "CPU variant\t: 0x%x\n", MIDR_VARIANT(midr));
+ 		seq_printf(m, "CPU part\t: 0x%03x\n", MIDR_PARTNUM(midr));
++#endif
+ 		seq_printf(m, "CPU revision\t: %d\n\n", MIDR_REVISION(midr));
+ 	}
+ 
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++	{
++		struct st_susfs_spoof_cpuinfo profile;
++		const char *hardware;
++
++		susfs_cpuinfo_snapshot(&profile);
++		hardware = !arch_read_hardware_id ? machine_name : arch_read_hardware_id();
++		if (profile.enabled && profile.hardware[0])
++			hardware = profile.hardware;
++		seq_printf(m, "Hardware\t: %s\n", hardware);
++	}
++#else
+ 	if (!arch_read_hardware_id)
+ 		seq_printf(m, "Hardware\t: %s\n", machine_name);
+ 	else
+ 		seq_printf(m, "Hardware\t: %s\n", arch_read_hardware_id());
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -35,4 +35,7 @@
+ #endif
+ #include <trace/events/power.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#include <linux/susfs.h>
++#endif
+ 
+ static LIST_HEAD(cpufreq_policy_list);
+@@ -743,19 +746,36 @@
+ }
+ 
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++#define show_susfs_freq(file_name, member) \
++static ssize_t show_##file_name(struct cpufreq_policy *policy, char *buf) \
++{ \
++	return sprintf(buf, "%u\n", susfs_cpuinfo_freq(policy->cpu, \
++		policy->member, policy->cpuinfo.max_freq)); \
++}
++show_susfs_freq(cpuinfo_min_freq, cpuinfo.min_freq);
++show_susfs_freq(cpuinfo_max_freq, cpuinfo.max_freq);
++show_susfs_freq(scaling_min_freq, min);
++show_susfs_freq(scaling_max_freq, max);
++#undef show_susfs_freq
++#else
+ show_one(cpuinfo_min_freq, cpuinfo.min_freq);
+ show_one(cpuinfo_max_freq, cpuinfo.max_freq);
+-show_one(cpuinfo_transition_latency, cpuinfo.transition_latency);
+ show_one(scaling_min_freq, min);
+ show_one(scaling_max_freq, max);
++#endif
++show_one(cpuinfo_transition_latency, cpuinfo.transition_latency);
+ 
+ static ssize_t show_scaling_cur_freq(struct cpufreq_policy *policy, char *buf)
+ {
+-	ssize_t ret;
++	unsigned int freq;
+ 
+ 	if (cpufreq_driver && cpufreq_driver->setpolicy && cpufreq_driver->get)
+-		ret = sprintf(buf, "%u\n", cpufreq_driver->get(policy->cpu));
++		freq = cpufreq_driver->get(policy->cpu);
+ 	else
+-		ret = sprintf(buf, "%u\n", policy->cur);
+-	return ret;
++		freq = policy->cur;
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++	freq = susfs_cpuinfo_freq(policy->cpu, freq, policy->cpuinfo.max_freq);
++#endif
++	return sprintf(buf, "%u\n", freq);
+ }
+ 

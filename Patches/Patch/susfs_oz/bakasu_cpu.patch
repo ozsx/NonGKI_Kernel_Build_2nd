@@ -1,0 +1,179 @@
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -224,6 +224,14 @@
+         - Spoof the output of /proc/bootconfig (gki) or /proc/cmdline (non-gki) with a user-defined file.
+         - Effective on all processes.
+ 
++config KSU_SUSFS_SPOOF_CPUINFO
++    bool "Enable optional CPUInfo reporting extension"
++    depends on KSU_SUSFS && ARM64
++    default n
++    help
++        - Optional CPU identity and frequency reporting for testing.
++        - Does not change CPU features or hardware policy.
++
+ config KSU_SUSFS_OPEN_REDIRECT
+     bool "Enable to redirect a path to be opened with another path (experimental)"
+     depends on KSU_SUSFS
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -1161,6 +1161,12 @@
+         return 0;
+     }
+ #endif //#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CPUINFO
++    case CMD_SUSFS_SET_SPOOF_CPUINFO: {
++        susfs_set_spoof_cpuinfo(arg);
++        return 0;
++    }
++#endif
+ #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+     case CMD_SUSFS_ADD_OPEN_REDIRECT: {
+         susfs_add_open_redirect(arg);
+diff --git a/userspace/ksud/src/android/susfs/cli.rs b/userspace/ksud/src/android/susfs/cli.rs
+--- a/userspace/ksud/src/android/susfs/cli.rs
++++ b/userspace/ksud/src/android/susfs/cli.rs
+@@ -161,6 +161,23 @@
+     SetCmdlineOrBootconfig {
+         /// Path to fake cmdline file or fake bootconfig file
+         path: String,
++    },
++
++    /// Configure an optional CPU reporting profile (runtime only).
++    #[command(name = "set_spoof_cpuinfo")]
++    SetSpoofCpuinfo {
++        #[arg(action = ArgAction::Set, value_parser = treat_int_as_boolean)]
++        enabled: bool,
++        #[arg(long, default_value = "")]
++        hardware: String,
++        /// Comma-separated values for CPU 0..7; "default" keeps the real value.
++        #[arg(long, default_value = "")]
++        implementer: String,
++        #[arg(long, default_value = "")]
++        part: String,
++        /// Comma-separated kHz values for CPU 0..7; "default" keeps the real value.
++        #[arg(long, default_value = "")]
++        max_khz: String,
+     },
+ 
+     /// Redirect the target path to be opened with user defined path and pre-defined uid scheme.
+@@ -335,6 +352,9 @@
+         }
+         SuSFSSubCommands::SetCmdlineOrBootconfig { path } => {
+             api::set_cmdline_or_bootconfig(&path)?;
++        }
++        SuSFSSubCommands::SetSpoofCpuinfo { enabled, hardware, implementer, part, max_khz } => {
++            api::set_spoof_cpuinfo(enabled, &hardware, &implementer, &part, &max_khz)?;
+         }
+         SuSFSSubCommands::AddOpenRedirect {
+             target_path,
+diff --git a/userspace/ksud/src/android/susfs/api/magic.rs b/userspace/ksud/src/android/susfs/api/magic.rs
+--- a/userspace/ksud/src/android/susfs/api/magic.rs
++++ b/userspace/ksud/src/android/susfs/api/magic.rs
+@@ -12,6 +12,7 @@
+ pub(super) const CMD_SUSFS_ENABLE_LOG: u64 = 0x555a0;
+ pub(super) const CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG: u64 = 0x555b0;
+ pub(super) const CMD_SUSFS_ADD_OPEN_REDIRECT: u64 = 0x555c0;
++pub(super) const CMD_SUSFS_SET_SPOOF_CPUINFO: u64 = 0x60070;
+ pub(super) const CMD_SUSFS_SHOW_VERSION: u64 = 0x555e1;
+ pub(super) const CMD_SUSFS_SHOW_ENABLED_FEATURES: u64 = 0x555e2;
+ pub(super) const CMD_SUSFS_SHOW_VARIANT: u64 = 0x555e3;
+diff --git a/userspace/ksud/src/android/susfs/api/prelude.rs b/userspace/ksud/src/android/susfs/api/prelude.rs
+--- a/userspace/ksud/src/android/susfs/api/prelude.rs
++++ b/userspace/ksud/src/android/susfs/api/prelude.rs
+@@ -1,6 +1,7 @@
+ pub use crate::android::susfs::api::features::{
+     avc_spoofing::enable_avc_log_spoofing,
+     enable_log::enable_log,
++    spoof_cpuinfo::set_spoof_cpuinfo,
+     open_redirect::add_open_redirect,
+     priority_uid_filter::set_priority_uid_filter,
+     show::{enabled_features, variant, version},
+diff --git a/userspace/ksud/src/android/susfs/api/features/mod.rs b/userspace/ksud/src/android/susfs/api/features/mod.rs
+--- a/userspace/ksud/src/android/susfs/api/features/mod.rs
++++ b/userspace/ksud/src/android/susfs/api/features/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod avc_spoofing;
++pub mod spoof_cpuinfo;
+ pub mod enable_log;
+ pub mod open_redirect;
+ pub mod package_list;
+diff --git a/userspace/ksud/src/android/susfs/api/features/spoof_cpuinfo.rs b/userspace/ksud/src/android/susfs/api/features/spoof_cpuinfo.rs
+new file mode 100644
+--- /dev/null
++++ b/userspace/ksud/src/android/susfs/api/features/spoof_cpuinfo.rs
+@@ -0,0 +1,72 @@
++use anyhow::{Result, ensure};
++
++use crate::android::susfs::api::{
++    magic::{CMD_SUSFS_SET_SPOOF_CPUINFO, ERR_CMD_NOT_SUPPORTED},
++    susfsctl::{parse_err, susfsctl},
++};
++
++const CPUS: usize = 8;
++const KEEP: u32 = u32::MAX;
++
++#[repr(C)]
++struct CpuInfo {
++    hardware: [u8; 64],
++    implementer: [u32; CPUS],
++    part: [u32; CPUS],
++    max_khz: [u32; CPUS],
++    enabled: i32,
++    err: i32,
++}
++
++const _: [(); 168] = [(); std::mem::size_of::<CpuInfo>()];
++const _: [(); 164] = [(); std::mem::offset_of!(CpuInfo, err)];
++
++fn parse_cpu_list(input: &str, default: u32, limit: u32) -> Result<[u32; CPUS]> {
++    let mut values = [default; CPUS];
++    if input.is_empty() {
++        return Ok(values);
++    }
++    for (i, raw) in input.split(',').enumerate() {
++        ensure!(i < CPUS, "maximum eight CPU entries");
++        let value = raw.trim();
++        if value == "default" {
++            continue;
++        }
++        let parsed = if let Some(hex) = value.strip_prefix("0x") {
++            u32::from_str_radix(hex, 16)?
++        } else {
++            value.parse::<u32>()?
++        };
++        ensure!(parsed <= limit, "CPU value out of range");
++        values[i] = parsed;
++    }
++    Ok(values)
++}
++
++pub fn set_spoof_cpuinfo(enabled: bool, hardware: &str, implementer: &str, part: &str, max_khz: &str) -> Result<()> {
++    let hw = hardware.as_bytes();
++    ensure!(hw.len() < 64 && hw.iter().all(|b| (32..=126).contains(b)), "hardware must be printable ASCII, at most 63 bytes");
++    let mut info = CpuInfo {
++        hardware: [0; 64],
++        implementer: parse_cpu_list(implementer, KEEP, 0xff)?,
++        part: parse_cpu_list(part, KEEP, 0xfff)?,
++        max_khz: parse_cpu_list(max_khz, 0, 10_000_000)?,
++        enabled: if enabled { 1 } else { 0 },
++        err: ERR_CMD_NOT_SUPPORTED,
++    };
++    info.hardware[..hw.len()].copy_from_slice(hw);
++    susfsctl(CMD_SUSFS_SET_SPOOF_CPUINFO, &mut info);
++    parse_err(CMD_SUSFS_SET_SPOOF_CPUINFO, info.err)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cpu_defaults_and_limits() {
++        assert_eq!(parse_cpu_list("0x41,default", KEEP, 0xff).unwrap()[..2], [0x41, KEEP]);
++        assert!(parse_cpu_list("0x100", KEEP, 0xff).is_err());
++        assert!(parse_cpu_list("1,1,1,1,1,1,1,1,1", 0, 10).is_err());
++    }
++}

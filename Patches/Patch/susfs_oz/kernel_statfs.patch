@@ -1,0 +1,275 @@
+diff --git a/fs/statfs.c b/fs/statfs.c
+--- a/fs/statfs.c
++++ b/fs/statfs.c
+@@ -9,6 +9,9 @@
+ #include <linux/uaccess.h>
+ #ifdef CONFIG_KSU_SUSFS
+ #include <linux/susfs_def.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++#include <linux/susfs.h>
++#endif
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ #include "internal.h"
+ 
+@@ -66,6 +69,22 @@
+ 	return retval;
+ }
+ 
++/* Kstat snapshot creation must keep using statfs_by_dentry() directly. */
++static int statfs_by_dentry_live(struct dentry *dentry, struct vfsmount *mnt,
++				 struct kstatfs *buf)
++{
++	int error = statfs_by_dentry(dentry, buf);
++
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++	if (!error) {
++		const struct path path = { .mnt = mnt, .dentry = dentry };
++
++		susfs_spoof_statfs(&path, buf);
++	}
++#endif
++	return error;
++}
++
+ #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
+ extern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);
+@@ -106,6 +125,13 @@
+ 		buf->f_flags = calculate_f_flags(mnt);
+ 		if (buf->f_frsize == 0)
+ 			buf->f_frsize = buf->f_bsize;
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++		{
++			const struct path path = { .mnt = mnt, .dentry = dentry };
++
++			susfs_spoof_statfs(&path, buf);
++		}
++#endif
+ 	}
+ 	return retval;
+ }
+@@ -133,12 +159,12 @@
+ 		if (path->mnt == no_sus_vfsmnt) {
+ 			dput(no_sus_vfsmnt->mnt_root);
+ 			mntput(no_sus_vfsmnt);
+-			error = statfs_by_dentry(path->dentry, buf);
++			error = statfs_by_dentry_live(path->dentry, path->mnt, buf);
+ 			if (!error)
+ 				buf->f_flags = calculate_f_flags(path->mnt);
+ 			return error;
+ 	}
+-		error = statfs_by_dentry(no_sus_vfsmnt->mnt_root, buf);
++		error = statfs_by_dentry_live(no_sus_vfsmnt->mnt_root, no_sus_vfsmnt, buf);
+ 		if (!error)
+ 			buf->f_flags = calculate_f_flags(no_sus_vfsmnt);
+ 		dput(no_sus_vfsmnt->mnt_root);
+@@ -147,7 +173,7 @@
+ 	}
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+-	error = statfs_by_dentry(path->dentry, buf);
++	error = statfs_by_dentry_live(path->dentry, path->mnt, buf);
+ 	if (!error)
+ 		buf->f_flags = calculate_f_flags(path->mnt);
+ 	return error;
+diff --git a/fs/susfs.c b/fs/susfs.c
+index 70b2239..20876de 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -31,6 +31,11 @@
+ #endif
+ #include <linux/hash.h>
+ #include <linux/susfs.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++#include <linux/magic.h>
++#include <linux/math64.h>
++#include <linux/spinlock.h>
++#endif
+ #include "fuse/fuse_i.h"
+ #include "mount.h"
+ #if IS_ENABLED(CONFIG_SDCARD_FS)
+@@ -2397,6 +2402,11 @@ void susfs_get_enabled_features(void __user **user_info) {
+ 	if (info->err) goto out_copy_to_user;
+ 	buf_ptr = info->enabled_features + copied_size;
+ #endif
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_STATFS\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
++	if (info->err) goto out_copy_to_user;
++	buf_ptr = info->enabled_features + copied_size;
++#endif
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
+ 	if (info->err) goto out_copy_to_user;
+@@ -2687,6 +2697,136 @@ static void susfs_run_extra_works(struct work_struct *work) {
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ }
+ 
++/* Independent StatFS extension, using the SUSFS v2 request/status ABI. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++#ifndef SDCARDFS_SUPER_MAGIC
++#define SDCARDFS_SUPER_MAGIC 0x5dca2df5
++#endif
++#ifndef F2FS_SUPER_MAGIC
++#define F2FS_SUPER_MAGIC 0xF2F52010
++#endif
++#define SUSFS_STATFS_MAX_BYTES (16ULL << 40)
++
++static DEFINE_SPINLOCK(susfs_spin_lock_spoof_statfs);
++static struct st_susfs_spoof_statfs my_spoof_statfs = {
++	.target_s_id = "",
++	.target_total_bytes = 0,
++	.enabled = 0,
++};
++static dev_t data_partition_dev;
++
++void susfs_set_spoof_statfs_bytes(void __user **user_info)
++{
++	struct st_susfs_spoof_statfs info = {0};
++	struct st_susfs_spoof_statfs __user *arg;
++	unsigned long flags;
++
++	if (!user_info || !*user_info)
++		return;
++	arg = (struct st_susfs_spoof_statfs __user *)*user_info;
++	if (copy_from_user(&info, arg, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out;
++	}
++	if ((info.enabled != 0 && info.enabled != 1) ||
++	    info.target_total_bytes > SUSFS_STATFS_MAX_BYTES ||
++	    (info.enabled && !info.target_total_bytes) ||
++	    !memchr(info.target_s_id, '\0', sizeof(info.target_s_id))) {
++		info.err = -EINVAL;
++		goto out;
++	}
++
++	info.err = 0;
++	spin_lock_irqsave(&susfs_spin_lock_spoof_statfs, flags);
++	my_spoof_statfs = info;
++	data_partition_dev = 0;
++	spin_unlock_irqrestore(&susfs_spin_lock_spoof_statfs, flags);
++out:
++	if (copy_to_user(&arg->err, &info.err, sizeof(info.err)))
++		SUSFS_LOGE("spoof_statfs: failed copying result to userspace\n");
++}
++
++/* Return a coherent configuration and select the target under one lock. */
++static u64 susfs_statfs_target_bytes(const struct super_block *sb, u64 blocks,
++				u64 block_size)
++{
++	unsigned long flags;
++	u64 target_bytes = 0;
++	bool large_fs;
++
++	large_fs = blocks > div64_u64(8ULL << 30, block_size);
++	spin_lock_irqsave(&susfs_spin_lock_spoof_statfs, flags);
++	if (!my_spoof_statfs.enabled || !my_spoof_statfs.target_total_bytes)
++		goto out;
++	if (my_spoof_statfs.target_s_id[0]) {
++		if (strncmp(sb->s_id, my_spoof_statfs.target_s_id,
++			    sizeof(my_spoof_statfs.target_s_id)))
++			goto out;
++	} else {
++		/* Original heuristic: first eligible large EXT4/F2FS device. */
++		if (sb->s_magic != EXT4_SUPER_MAGIC &&
++		    sb->s_magic != F2FS_SUPER_MAGIC)
++			goto out;
++		if (!data_partition_dev && large_fs)
++			data_partition_dev = sb->s_dev;
++		if (!data_partition_dev || sb->s_dev != data_partition_dev)
++			goto out;
++	}
++	target_bytes = my_spoof_statfs.target_total_bytes;
++out:
++	spin_unlock_irqrestore(&susfs_spin_lock_spoof_statfs, flags);
++	return target_bytes;
++}
++
++/* Report the requested filesystem total in fragment-sized blocks.
++ * Keep actual used blocks, reserved blocks and inode counts unchanged.
++ * The extension is increase-only; do not invent allocation geometry.
++ */
++static void susfs_statfs_scale(struct kstatfs *buf, u64 target_bytes, u64 block_size)
++{
++	u64 target_blocks, used_blocks, reserved;
++
++	if (!target_bytes || target_bytes > SUSFS_STATFS_MAX_BYTES || !block_size ||
++	    !buf->f_blocks || buf->f_bfree > buf->f_blocks ||
++	    buf->f_bavail > buf->f_bfree)
++		return;
++
++	target_blocks = div64_u64(target_bytes, block_size);
++	if (target_blocks <= buf->f_blocks)
++		return;
++
++	used_blocks = buf->f_blocks - buf->f_bfree;
++	reserved = buf->f_bfree - buf->f_bavail;
++	buf->f_blocks = target_blocks;
++	buf->f_bfree = target_blocks - used_blocks;
++	buf->f_bavail = buf->f_bfree - reserved;
++}
++
++void susfs_spoof_statfs(const struct path *path, struct kstatfs *buf)
++{
++	const struct super_block *sb;
++	u64 block_size, target_bytes;
++
++	if (uid_eq(current_uid(), GLOBAL_ROOT_UID) || !path || !path->dentry ||
++	    !buf || !path->dentry->d_sb || !buf->f_blocks ||
++	    buf->f_bfree > buf->f_blocks || buf->f_bavail > buf->f_bfree)
++		return;
++	sb = path->dentry->d_sb;
++	if (sb->s_magic == SDCARDFS_SUPER_MAGIC || sb->s_magic == TMPFS_MAGIC)
++		return;
++	if (buf->f_frsize > 0)
++		block_size = buf->f_frsize;
++	else if (buf->f_bsize > 0)
++		block_size = buf->f_bsize;
++	else
++		return;
++
++	target_bytes = susfs_statfs_target_bytes(sb, buf->f_blocks, block_size);
++	if (target_bytes)
++		susfs_statfs_scale(buf, target_bytes, block_size);
++}
++#endif /* CONFIG_KSU_SUSFS_SPOOF_STATFS */
++
+ /* susfs_init */
+ void susfs_init(void) {\
+ 	SUSFS_LOGI("Initializing susfs_extra_works\n");
+diff --git a/include/linux/susfs.h b/include/linux/susfs.h
+index a58550d..de9ef1a 100644
+--- a/include/linux/susfs.h
++++ b/include/linux/susfs.h
+@@ -106,6 +106,19 @@ struct st_susfs_sus_kstat_hlist {
+ };
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
++/* Independent StatFS extension: byte-based request and status, 48-byte layout. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++struct st_susfs_spoof_statfs {
++	char target_s_id[32];
++	__u64 target_total_bytes;
++	__s32 enabled;
++	__s32 err;
++};
++
++void susfs_set_spoof_statfs_bytes(void __user **user_info);
++void susfs_spoof_statfs(const struct path *path, struct kstatfs *buf);
++#endif /* CONFIG_KSU_SUSFS_SPOOF_STATFS */
++
+ /* spoof_uname */
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ struct st_susfs_uname {
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+index f4dd686..964c8f9 100644
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -47,6 +47,7 @@
+ #define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x60010
+ #define CMD_SUSFS_ADD_SUS_MAP 0x60020
+ #define CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x60030
++#define CMD_SUSFS_SET_SPOOF_STATFS_BYTES 0x60040
+ 
+ #define SUSFS_MAX_LEN_PATHNAME 256 // 256 should address many paths already unless you are doing some strange experimental stuff, then set your own desired length
+ #define SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE 8192 // 8192 is enough I guess

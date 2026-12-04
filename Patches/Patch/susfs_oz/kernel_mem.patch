@@ -1,0 +1,196 @@
+diff --git a/fs/susfs.c b/fs/susfs.c
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -15,6 +15,12 @@
+ #include <linux/fdtable.h>
+ #include <linux/statfs.h>
+ #include <linux/random.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++#include <linux/mm.h>
++#include <linux/sysinfo.h>
++#include <linux/math64.h>
++#include <linux/spinlock.h>
++#endif
+ #include <linux/kthread.h>
+ #include <linux/delay.h>
+ #include <linux/workqueue.h>
+@@ -1460,6 +1466,63 @@
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ 
++/* Optional reporting-only MemInfo extension. Do not hook core MM helpers. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++#define SUSFS_MEMINFO_MAX_BYTES (1ULL << 40)
++static DEFINE_SPINLOCK(susfs_meminfo_lock);
++static struct st_susfs_spoof_meminfo susfs_meminfo_profile;
++
++void susfs_set_spoof_meminfo(void __user **user_info)
++{
++	struct st_susfs_spoof_meminfo info = { 0 };
++	struct st_susfs_spoof_meminfo __user *up = *user_info;
++	unsigned long flags;
++
++	if (copy_from_user(&info, up, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out;
++	}
++	if ((info.enabled != 0 && info.enabled != 1) ||
++	    info.target_total_bytes > SUSFS_MEMINFO_MAX_BYTES ||
++	    (info.enabled && info.target_total_bytes < PAGE_SIZE)) {
++		info.err = -EINVAL;
++		goto out;
++	}
++	info.err = 0;
++	spin_lock_irqsave(&susfs_meminfo_lock, flags);
++	susfs_meminfo_profile = info;
++	spin_unlock_irqrestore(&susfs_meminfo_lock, flags);
++out:
++	if (copy_to_user(&up->err, &info.err, sizeof(info.err)))
++		SUSFS_LOGE("meminfo: status copy failed\n");
++}
++
++/* Return one profile-derived delta for this reporting snapshot. */
++unsigned long susfs_meminfo_report(struct sysinfo *info)
++{
++	struct st_susfs_spoof_meminfo profile;
++	unsigned long flags, diff;
++	u64 pages;
++
++	if (!info || uid_eq(current_uid(), GLOBAL_ROOT_UID))
++		return 0;
++	spin_lock_irqsave(&susfs_meminfo_lock, flags);
++	profile = susfs_meminfo_profile;
++	spin_unlock_irqrestore(&susfs_meminfo_lock, flags);
++	if (!profile.enabled || info->mem_unit != PAGE_SIZE)
++		return 0;
++	pages = profile.target_total_bytes >> PAGE_SHIFT;
++	if (pages <= info->totalram || pages > ULONG_MAX ||
++	    info->freeram > info->totalram)
++		return 0;
++
++	diff = (unsigned long)pages - info->totalram;
++	info->totalram = (unsigned long)pages;
++	info->freeram += div_u64((u64)diff * 65, 100);
++	return diff;
++}
++#endif /* CONFIG_KSU_SUSFS_SPOOF_MEMINFO */
++
+ /* enable_log */
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ void susfs_enable_log(void __user **user_info) {
+@@ -2407,6 +2470,11 @@
+ 	if (info->err) goto out_copy_to_user;
+ 	buf_ptr = info->enabled_features + copied_size;
+ #endif
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_MEMINFO\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
++	if (info->err) goto out_copy_to_user;
++	buf_ptr = info->enabled_features + copied_size;
++#endif
+ #ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+ 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
+ 	if (info->err) goto out_copy_to_user;
+diff --git a/include/linux/susfs.h b/include/linux/susfs.h
+--- a/include/linux/susfs.h
++++ b/include/linux/susfs.h
+@@ -115,6 +115,18 @@
+ };
+ #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ 
++/* Optional MemInfo reporting extension. Size is in bytes. */
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++struct sysinfo;
++struct st_susfs_spoof_meminfo {
++	__u64 target_total_bytes;
++	__s32 enabled;
++	__s32 err;
++};
++void susfs_set_spoof_meminfo(void __user **user_info);
++unsigned long susfs_meminfo_report(struct sysinfo *info);
++#endif
++
+ /* enable_log */
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ struct st_susfs_log {
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -35,6 +35,7 @@
+ #define CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY 0x55572
+ #define CMD_SUSFS_ADD_TRY_UMOUNT 0x55580 /* deprecated */
+ #define CMD_SUSFS_SET_UNAME 0x55590
++#define CMD_SUSFS_SET_SPOOF_MEMINFO 0x60060
+ #define CMD_SUSFS_ENABLE_LOG 0x555a0
+ #define CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG 0x555b0
+ #define CMD_SUSFS_ADD_OPEN_REDIRECT 0x555c0
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -19,4 +19,8 @@
+ #include <asm/pgtable.h>
+ #include "internal.h"
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++#include <linux/math64.h>
++#include <linux/susfs.h>
++#endif
+ 
+ void __attribute__((weak)) arch_report_meminfo(struct seq_file *m)
+@@ -51,4 +55,8 @@
+ 	unsigned long pages[NR_LRU_LISTS];
+ 	int lru;
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++	unsigned long spoof_diff_pages;
++	unsigned long fake_cache, fake_anon, fake_inactive_file;
++#endif
+ 
+ 	si_meminfo(&i);
+@@ -65,4 +73,21 @@
+ 
+ 	available = si_mem_available();
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++	spoof_diff_pages = susfs_meminfo_report(&i);
++	fake_anon = 0;
++	if (spoof_diff_pages) {
++		fake_cache = div_u64((u64)spoof_diff_pages * 25, 100);
++		fake_anon = div_u64((u64)spoof_diff_pages * 10, 100);
++		fake_inactive_file = div_u64((u64)fake_cache * 60, 100);
++
++		cached += fake_cache;
++		pages[LRU_INACTIVE_FILE] += fake_inactive_file;
++		pages[LRU_ACTIVE_FILE] += fake_cache - fake_inactive_file;
++		pages[LRU_ACTIVE_ANON] += fake_anon;
++		available = min_t(u64, (u64)max(available, 0L) +
++			div_u64((u64)spoof_diff_pages * 80, 100),
++			min_t(u64, i.totalram, LONG_MAX));
++	}
++#endif
+ 
+ 	show_val_kb(m, "MemTotal:       ", i.totalram);
+@@ -101,6 +126,11 @@
+ 	show_val_kb(m, "Writeback:      ",
+ 		    global_node_page_state(NR_WRITEBACK));
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++	show_val_kb(m, "AnonPages:      ",
++		    global_node_page_state(NR_ANON_MAPPED) + fake_anon);
++#else
+ 	show_val_kb(m, "AnonPages:      ",
+ 		    global_node_page_state(NR_ANON_MAPPED));
++#endif
+ 	show_val_kb(m, "Mapped:         ",
+ 		    global_node_page_state(NR_FILE_MAPPED));
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2370,2 +2370,5 @@
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++extern unsigned long susfs_meminfo_report(struct sysinfo *info);
++#endif
+ static int do_sysinfo(struct sysinfo *info)
+ {
+@@ -2390,3 +2393,6 @@
+ 	si_meminfo(info);
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++	susfs_meminfo_report(info);
++#endif
+ 	si_swapinfo(info);
+ 

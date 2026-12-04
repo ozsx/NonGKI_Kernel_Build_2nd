@@ -1,0 +1,163 @@
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -201,6 +201,15 @@
+         - Allow spoofing the string returned by uname syscall to user-defined string.
+         - Effective on all processes.
+ 
++config KSU_SUSFS_SPOOF_MEMINFO
++    bool "Enable optional MemInfo reporting extension"
++    depends on KSU_SUSFS
++    default n
++    help
++        - Changes reported total/free/cache/anonymous memory and availability.
++        - Does not modify core memory accounting or physical RAM.
++        - Disabled until explicitly configured at runtime.
++
+ config KSU_SUSFS_ENABLE_LOG
+     bool "Enable logging susfs log to kernel"
+     depends on KSU_SUSFS
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -1149,6 +1149,12 @@
+         return 0;
+     }
+ #endif //#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
++#ifdef CONFIG_KSU_SUSFS_SPOOF_MEMINFO
++    case CMD_SUSFS_SET_SPOOF_MEMINFO: {
++        susfs_set_spoof_meminfo(arg);
++        return 0;
++    }
++#endif
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+     case CMD_SUSFS_ENABLE_LOG: {
+         susfs_enable_log(arg);
+diff --git a/userspace/ksud/src/android/susfs/cli.rs b/userspace/ksud/src/android/susfs/cli.rs
+--- a/userspace/ksud/src/android/susfs/cli.rs
++++ b/userspace/ksud/src/android/susfs/cli.rs
+@@ -146,6 +146,15 @@
+     /// Spoof uname for all processes.
+     #[command(name = "set_uname")]
+     SetUname { release: String, version: String },
++
++    /// Configure reported RAM total with proportional free/cache/anonymous reporting (runtime only).
++    #[command(name = "set_spoof_meminfo")]
++    SetSpoofMeminfo {
++        #[arg(action = ArgAction::Set, value_parser = treat_int_as_boolean)]
++        enabled: bool,
++        #[arg(value_parser = api::parse_ram_bytes)]
++        target_total_bytes: u64,
++    },
+ 
+     /// SUSFS log in kernel.
+     #[command(name = "enable_log")]
+@@ -330,6 +339,9 @@
+         SuSFSSubCommands::HideSusMntsForNonSuProcs { enabled } => {
+             api::hide_sus_mnts_for_non_su_procs(enabled)?;
+         }
++        SuSFSSubCommands::SetSpoofMeminfo { enabled, target_total_bytes } => {
++            api::set_spoof_meminfo(enabled, target_total_bytes)?;
++        }
+         SuSFSSubCommands::EnableLog { enabled } => {
+             api::enable_log(enabled)?;
+         }
+diff --git a/userspace/ksud/src/android/susfs/api/magic.rs b/userspace/ksud/src/android/susfs/api/magic.rs
+--- a/userspace/ksud/src/android/susfs/api/magic.rs
++++ b/userspace/ksud/src/android/susfs/api/magic.rs
+@@ -9,6 +9,7 @@
+ pub(super) const CMD_SUSFS_UPDATE_SUS_KSTAT: u64 = 0x55571;
+ pub(super) const CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY: u64 = 0x55572;
+ pub(super) const CMD_SUSFS_SET_UNAME: u64 = 0x55590;
++pub(super) const CMD_SUSFS_SET_SPOOF_MEMINFO: u64 = 0x60060;
+ pub(super) const CMD_SUSFS_ENABLE_LOG: u64 = 0x555a0;
+ pub(super) const CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG: u64 = 0x555b0;
+ pub(super) const CMD_SUSFS_ADD_OPEN_REDIRECT: u64 = 0x555c0;
+diff --git a/userspace/ksud/src/android/susfs/api/prelude.rs b/userspace/ksud/src/android/susfs/api/prelude.rs
+--- a/userspace/ksud/src/android/susfs/api/prelude.rs
++++ b/userspace/ksud/src/android/susfs/api/prelude.rs
+@@ -8,6 +8,7 @@
+     spoof_uname::set_uname,
+     sus_kstat::{add_sus_kstat, add_sus_kstat_statically, update_sus_kstat},
+     sus_map::add_sus_map,
++    spoof_meminfo::{parse_ram_bytes, set_spoof_meminfo},
+     sus_mount::hide_sus_mnts_for_non_su_procs,
+     sus_path::add_sus_path,
+     sus_path_uid_filter::set_sus_path_uid_filter,
+diff --git a/userspace/ksud/src/android/susfs/api/features/mod.rs b/userspace/ksud/src/android/susfs/api/features/mod.rs
+--- a/userspace/ksud/src/android/susfs/api/features/mod.rs
++++ b/userspace/ksud/src/android/susfs/api/features/mod.rs
+@@ -8,6 +8,7 @@
+ pub mod spoof_uname;
+ pub mod sus_kstat;
+ pub mod sus_map;
++pub mod spoof_meminfo;
+ pub mod sus_mount;
+ pub mod sus_path;
+ pub mod sus_path_uid_filter;
+diff --git a/userspace/ksud/src/android/susfs/api/features/spoof_meminfo.rs b/userspace/ksud/src/android/susfs/api/features/spoof_meminfo.rs
+new file mode 100644
+--- /dev/null
++++ b/userspace/ksud/src/android/susfs/api/features/spoof_meminfo.rs
+@@ -0,0 +1,61 @@
++use anyhow::{Result, ensure};
++
++use crate::android::susfs::api::{
++    magic::{CMD_SUSFS_SET_SPOOF_MEMINFO, ERR_CMD_NOT_SUPPORTED},
++    susfsctl::{parse_err, susfsctl},
++};
++
++const MAX_RAM_BYTES: u64 = 1_u64 << 40;
++
++#[repr(C)]
++struct MemInfo {
++    target_total_bytes: u64,
++    enabled: i32,
++    err: i32,
++}
++
++const _: [(); 16] = [(); std::mem::size_of::<MemInfo>()];
++const _: [(); 12] = [(); std::mem::offset_of!(MemInfo, err)];
++
++pub fn parse_ram_bytes(input: &str) -> Result<u64, String> {
++    let input = input.trim();
++    let n = input.bytes().take_while(|b| b.is_ascii_digit()).count();
++    let (digits, suffix) = input.split_at(n);
++    let value = digits.parse::<u64>().map_err(|_| "invalid byte count".to_string())?;
++    let multiplier = match suffix {
++        "" | "B" => 1,
++        "KB" => 1_000,
++        "MB" => 1_000_000,
++        "GB" => 1_000_000_000,
++        "TB" => 1_000_000_000_000,
++        "KiB" => 1 << 10,
++        "MiB" => 1 << 20,
++        "GiB" => 1 << 30,
++        "TiB" => 1 << 40,
++        _ => return Err("use bytes or an explicit SI/IEC suffix".into()),
++    };
++    value.checked_mul(multiplier).filter(|v| *v <= MAX_RAM_BYTES)
++        .ok_or_else(|| "RAM total exceeds 1 TiB".into())
++}
++
++pub fn set_spoof_meminfo(enabled: bool, target_total_bytes: u64) -> Result<()> {
++    ensure!(target_total_bytes <= MAX_RAM_BYTES, "RAM total exceeds 1 TiB");
++    ensure!(!enabled || target_total_bytes >= 4096, "RAM total too small");
++    let mut info = MemInfo { target_total_bytes, enabled: if enabled { 1 } else { 0 }, err: ERR_CMD_NOT_SUPPORTED };
++    susfsctl(CMD_SUSFS_SET_SPOOF_MEMINFO, &mut info);
++    parse_err(CMD_SUSFS_SET_SPOOF_MEMINFO, info.err)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn units_and_limits() {
++        assert_eq!(parse_ram_bytes("12GB"), Ok(12_000_000_000));
++        assert_eq!(parse_ram_bytes("12GiB"), Ok(12_884_901_888));
++        assert!(parse_ram_bytes("2TiB").is_err());
++        assert!(parse_ram_bytes("1.5GB").is_err());
++        assert!(parse_ram_bytes("18446744073709551615GB").is_err());
++    }
++}

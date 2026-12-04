@@ -1,0 +1,114 @@
+name: 'Patch SUSFS OZ extensions'
+description: 'Apply independent MemInfo, CPUInfo and StatFS extensions to SUSFS 2.4.0 and BakaSU.'
+runs:
+  using: 'composite'
+  steps:
+    - name: Apply SUSFS OZ extensions
+      if: env.SUSFS_ENABLE == 'true' && env.SUSFS_OZ_ENABLE == 'true'
+      shell: bash
+      env:
+        OZ_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        declare -a selected=()
+        declare -A config=( [mem]=KSU_SUSFS_SPOOF_MEMINFO [cpu]=KSU_SUSFS_SPOOF_CPUINFO [statfs]=KSU_SUSFS_SPOOF_STATFS )
+        for feature in mem cpu statfs; do
+          case "$feature" in
+            mem) enabled="${SUSFS_OZ_MEM:-false}" ;;
+            cpu) enabled="${SUSFS_OZ_CPU:-false}" ;;
+            statfs) enabled="${SUSFS_OZ_STATFS:-false}" ;;
+          esac
+          case "$enabled" in
+            true) selected+=("$feature") ;;
+            false) ;;
+            *) echo "::error::Invalid boolean for SUSFS OZ $feature: $enabled"; exit 1 ;;
+          esac
+        done
+        if ((${#selected[@]} == 0)); then
+          echo '[+] No SUSFS OZ extensions selected.'
+          exit 0
+        fi
+
+        [[ "${KERNEL_VERSION:-}" == 4.9 ]] || { echo '::error::SUSFS OZ patches target kernel 4.9 only.'; exit 1; }
+        kernel_root="$(realpath -e "${GITHUB_WORKSPACE}/device_kernel")"
+        grep -Eq '^#define[[:space:]]+SUSFS_VERSION[[:space:]]+"v?2\.4\.0"' "$kernel_root/include/linux/susfs.h" || {
+          echo '::error::Apply the SUSFS 2.4.0 base patch first.'; exit 1;
+        }
+        if [[ "${SUSFS_OZ_CPU:-false}" == true && "${KERNEL_ARCH:-}" != arm64 ]]; then
+          echo '::error::CPUInfo patch requires arm64.'; exit 1
+        fi
+        : "${KERNEL_ARCH:?Missing KERNEL_ARCH}" "${DEFCONFIG_NAME:?Missing DEFCONFIG_NAME}"
+        defconfig="$kernel_root/arch/$KERNEL_ARCH/configs/$DEFCONFIG_NAME"
+        [[ -f "$defconfig" ]] || { echo "::error::Defconfig not found: $defconfig"; exit 1; }
+
+        if [[ -n "${SUSFS_OZ_BAKASU_ROOT:-}" ]]; then
+          bakasu_root="$(realpath -e "$SUSFS_OZ_BAKASU_ROOT")"
+        else
+          driver_root="$(realpath -e "$kernel_root/drivers/kernelsu")"
+          bakasu_root="$(dirname "$driver_root")"
+          [[ "$(basename "$driver_root")" == kernel ]] || {
+            echo '::error::Cannot infer BakaSU root. Set SUSFS_OZ_BAKASU_ROOT explicitly.'; exit 1;
+          }
+        fi
+        [[ -f "$bakasu_root/kernel/Kconfig" && -f "$bakasu_root/kernel/supercall/dispatch.c" && -f "$bakasu_root/userspace/ksud/src/android/susfs/cli.rs" ]] || {
+          echo '::error::Full BakaSU source (kernel and userspace) is required.'; exit 1;
+        }
+        [[ "$(realpath -e "$kernel_root/drivers/kernelsu")" == "$(realpath -e "$bakasu_root/kernel")" ]] || {
+          echo '::error::BakaSU root does not match the kernel driver being built.'; exit 1;
+        }
+
+        if [[ -n "${SUSFS_OZ_PATCH_DIR:-}" ]]; then
+          patch_dir="$SUSFS_OZ_PATCH_DIR"
+        elif [[ -d /tmp/Patches/Patch/susfs_oz ]]; then
+          patch_dir=/tmp/Patches/Patch/susfs_oz
+        else
+          patch_dir="$OZ_ACTION_PATH/../../../Patches/Patch/susfs_oz"
+        fi
+        patch_dir="$(realpath -e "$patch_dir")"
+
+        # Do not let git discover an unrelated enclosing repository.
+        apply_in() {
+          local root="$1"; shift
+          GIT_CEILING_DIRECTORIES="$(dirname "$root")" git -C "$root" apply "$@"
+        }
+        declare -a pending_roots=() pending_patches=()
+        preflight() {
+          local root="$1" file="$2"
+          [[ -s "$file" ]] || { echo "::error::Missing patch: $file"; exit 1; }
+          if apply_in "$root" --reverse --check "$file" >/dev/null 2>&1; then
+            echo "[=] Already applied: $(basename "$file")"
+          else
+            apply_in "$root" --check --whitespace=error-all "$file"
+            pending_roots+=("$root")
+            pending_patches+=("$file")
+          fi
+        }
+        for feature in "${selected[@]}"; do
+          preflight "$kernel_root" "$patch_dir/kernel_${feature}.patch"
+          preflight "$bakasu_root" "$patch_dir/bakasu_${feature}.patch"
+        done
+
+        # All selected patches must pass preflight before any file is modified.
+        for i in "${!pending_patches[@]}"; do
+          apply_in "${pending_roots[$i]}" --whitespace=error-all "${pending_patches[$i]}"
+          echo "[+] Applied: $(basename "${pending_patches[$i]}")"
+        done
+
+        set_config() {
+          local symbol="$1" state="$2"
+          sed -i -E "/^(CONFIG_${symbol}=|# CONFIG_${symbol} is not set$)/d" "$defconfig"
+          if [[ "$state" == y ]]; then
+            printf '\nCONFIG_%s=y\n' "$symbol" >> "$defconfig"
+          elif grep -q "^config $symbol$" "$bakasu_root/kernel/Kconfig"; then
+            printf '\n# CONFIG_%s is not set\n' "$symbol" >> "$defconfig"
+          fi
+        }
+        for feature in mem cpu statfs; do
+          state=n
+          for enabled_feature in "${selected[@]}"; do
+            [[ "$enabled_feature" != "$feature" ]] || state=y
+          done
+          set_config "${config[$feature]}" "$state"
+        done
+        echo '[+] SUSFS OZ patching completed.'

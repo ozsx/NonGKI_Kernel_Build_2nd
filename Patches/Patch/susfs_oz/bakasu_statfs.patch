@@ -1,0 +1,191 @@
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+index da8787d..2722d64 100644
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -193,6 +193,14 @@ config KSU_SUSFS_SUS_KSTAT
+         - Allow spoofing the kstat of user-defined file/directory.
+         - Effective only on zygote spawned user app process with uid >= 10000.
+ 
++config KSU_SUSFS_SPOOF_STATFS
++    bool "Enable StatFS capacity extension"
++    depends on KSU_SUSFS
++    default n
++    help
++        - Optional filesystem reporting extension.
++        - Does not change physical storage capacity.
++
+ config KSU_SUSFS_SPOOF_UNAME
+     bool "Enable to spoof uname"
+     depends on KSU_SUSFS
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index df71d09..357345a 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -1143,6 +1143,12 @@ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
+         return 0;
+     }
+ #endif //#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++#ifdef CONFIG_KSU_SUSFS_SPOOF_STATFS
++    case CMD_SUSFS_SET_SPOOF_STATFS_BYTES: {
++        susfs_set_spoof_statfs_bytes(arg);
++        return 0;
++    }
++#endif
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+     case CMD_SUSFS_SET_UNAME: {
+         susfs_set_uname(arg);
+diff --git a/userspace/ksud/src/android/susfs/api/features/mod.rs b/userspace/ksud/src/android/susfs/api/features/mod.rs
+index a10ed86..06a1cfc 100644
+--- a/userspace/ksud/src/android/susfs/api/features/mod.rs
++++ b/userspace/ksud/src/android/susfs/api/features/mod.rs
+@@ -5,6 +5,7 @@ pub mod package_list;
+ pub mod priority_uid_filter;
+ pub mod show;
+ pub mod spoof_cmdline_or_bootconfig;
++pub mod spoof_statfs;
+ pub mod spoof_uname;
+ pub mod sus_kstat;
+ pub mod sus_map;
+diff --git a/userspace/ksud/src/android/susfs/api/features/spoof_statfs.rs b/userspace/ksud/src/android/susfs/api/features/spoof_statfs.rs
+new file mode 100644
+index 0000000..95b7b91
+--- /dev/null
++++ b/userspace/ksud/src/android/susfs/api/features/spoof_statfs.rs
+@@ -0,0 +1,77 @@
++use anyhow::{Result, ensure};
++
++use crate::android::susfs::api::{
++    magic::{CMD_SUSFS_SET_SPOOF_STATFS_BYTES, ERR_CMD_NOT_SUPPORTED},
++    susfsctl::{parse_err, susfsctl},
++};
++
++const MAX_BYTES: u64 = 16_u64 << 40;
++
++#[repr(C)]
++struct SusfsStatfs {
++    target_s_id: [u8; 32],
++    target_total_bytes: u64,
++    enabled: i32,
++    err: i32,
++}
++
++const _: [(); 48] = [(); std::mem::size_of::<SusfsStatfs>()];
++const _: [(); 32] = [(); std::mem::offset_of!(SusfsStatfs, target_total_bytes)];
++const _: [(); 40] = [(); std::mem::offset_of!(SusfsStatfs, enabled)];
++const _: [(); 44] = [(); std::mem::offset_of!(SusfsStatfs, err)];
++
++/// Bare integers are bytes; explicit suffixes distinguish SI and IEC units.
++/// Integer-only input avoids floating-point rounding and ambiguous units.
++pub fn parse_statfs_capacity(input: &str) -> Result<u64, String> {
++    let input = input.trim();
++    let n = input.bytes().take_while(|b| b.is_ascii_digit()).count();
++    let (digits, suffix) = input.split_at(n);
++    let value = digits.parse::<u64>().map_err(|_| "invalid capacity integer".to_string())?;
++    let multiplier = match suffix {
++        "" | "B" => 1,
++        "KB" => 1_000,
++        "MB" => 1_000_000,
++        "GB" => 1_000_000_000,
++        "TB" => 1_000_000_000_000,
++        "KiB" => 1 << 10,
++        "MiB" => 1 << 20,
++        "GiB" => 1 << 30,
++        "TiB" => 1 << 40,
++        _ => return Err("use bytes or an explicit KB/MB/GB/TB/KiB/MiB/GiB/TiB suffix".into()),
++    };
++    value.checked_mul(multiplier).filter(|v| *v <= MAX_BYTES)
++        .ok_or_else(|| "capacity exceeds 16 TiB".into())
++}
++
++pub fn set_spoof_statfs_bytes(enabled: bool, target_total_bytes: u64, target_s_id: &str) -> Result<()> {
++    ensure!(target_total_bytes <= MAX_BYTES, "capacity exceeds 16 TiB");
++    ensure!(!enabled || target_total_bytes != 0, "enabled capacity must be nonzero");
++    let id = target_s_id.as_bytes();
++    ensure!(id.len() < 32 && !id.contains(&0), "invalid target_s_id");
++
++    let mut info = SusfsStatfs {
++        target_s_id: [0; 32],
++        target_total_bytes,
++        enabled: if enabled { 1 } else { 0 },
++        err: ERR_CMD_NOT_SUPPORTED,
++    };
++    info.target_s_id[..id.len()].copy_from_slice(id);
++    susfsctl(CMD_SUSFS_SET_SPOOF_STATFS_BYTES, &mut info);
++    parse_err(CMD_SUSFS_SET_SPOOF_STATFS_BYTES, info.err)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::parse_statfs_capacity as parse;
++
++    #[test]
++    fn capacity_units_and_bounds() {
++        assert_eq!(parse("256GB"), Ok(256_000_000_000));
++        assert_eq!(parse("256GiB"), Ok(274_877_906_944));
++        assert_eq!(parse("123456789"), Ok(123_456_789));
++        assert_eq!(parse("16TiB"), Ok(16_u64 << 40));
++        for invalid in ["", "-1", "1.5GB", "17TiB", "18446744073709551615GB", "1gb"] {
++            assert!(parse(invalid).is_err());
++        }
++    }
++}
+diff --git a/userspace/ksud/src/android/susfs/api/magic.rs b/userspace/ksud/src/android/susfs/api/magic.rs
+index f0e5c67..594321d 100644
+--- a/userspace/ksud/src/android/susfs/api/magic.rs
++++ b/userspace/ksud/src/android/susfs/api/magic.rs
+@@ -17,6 +17,7 @@ pub(super) const CMD_SUSFS_SHOW_ENABLED_FEATURES: u64 = 0x555e2;
+ pub(super) const CMD_SUSFS_SHOW_VARIANT: u64 = 0x555e3;
+ pub(super) const CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING: u64 = 0x60010;
+ pub(super) const CMD_SUSFS_SET_PRIORITY_UID_FILTER: u64 = 0x60030;
++pub(super) const CMD_SUSFS_SET_SPOOF_STATFS_BYTES: u64 = 0x60040;
+ pub(super) const SUSFS_APP_STR_BUF_SIZE: usize = 65535;
+ pub(super) const CMD_SUSFS_ADD_SUS_MAP: u64 = 0x60020;
+ 
+diff --git a/userspace/ksud/src/android/susfs/api/prelude.rs b/userspace/ksud/src/android/susfs/api/prelude.rs
+index 3fd1b61..9407f23 100644
+--- a/userspace/ksud/src/android/susfs/api/prelude.rs
++++ b/userspace/ksud/src/android/susfs/api/prelude.rs
+@@ -5,6 +5,7 @@ pub use crate::android::susfs::api::features::{
+     priority_uid_filter::set_priority_uid_filter,
+     show::{enabled_features, variant, version},
+     spoof_cmdline_or_bootconfig::set_cmdline_or_bootconfig,
++    spoof_statfs::{parse_statfs_capacity, set_spoof_statfs_bytes},
+     spoof_uname::set_uname,
+     sus_kstat::{add_sus_kstat, add_sus_kstat_statically, update_sus_kstat},
+     sus_map::add_sus_map,
+diff --git a/userspace/ksud/src/android/susfs/cli.rs b/userspace/ksud/src/android/susfs/cli.rs
+index 2a0f09a..aab7f78 100644
+--- a/userspace/ksud/src/android/susfs/cli.rs
++++ b/userspace/ksud/src/android/susfs/cli.rs
+@@ -143,6 +143,17 @@ pub enum SuSFSSubCommands {
+         blksize: std::option::Option<i64>,
+     },
+ 
++    /// Set the optional StatFS capacity extension in bytes (runtime only).
++    #[command(name = "set_spoof_statfs_bytes")]
++    SetSpoofStatfs {
++        #[arg(action = ArgAction::Set, value_parser = treat_int_as_boolean)]
++        enabled: bool,
++        #[arg(value_parser = api::parse_statfs_capacity)]
++        target_total_bytes: u64,
++        #[arg(long, default_value = "")]
++        target_s_id: String,
++    },
++
+     /// Spoof uname for all processes.
+     #[command(name = "set_uname")]
+     SetUname { release: String, version: String },
+@@ -324,6 +335,13 @@ pub fn run_main(args: SusfsArgs) -> Result<()> {
+                 ctime_nsec, blocks, blksize,
+             )?;
+         }
++        SuSFSSubCommands::SetSpoofStatfs {
++            enabled,
++            target_total_bytes,
++            target_s_id,
++        } => {
++            api::set_spoof_statfs_bytes(enabled, target_total_bytes, &target_s_id)?;
++        }
+         SuSFSSubCommands::SetUname { release, version } => {
+             api::set_uname(&release, &version)?;
+         }
