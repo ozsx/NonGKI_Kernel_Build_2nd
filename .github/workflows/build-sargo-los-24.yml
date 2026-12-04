@@ -112,6 +112,14 @@ jobs:
       - name: 🪝 Patch Kernel of SUSFS
         uses: ./.github/workflows/patch-susfs
 
+      - name: ♥ Patch SUSFS OZ
+        uses: ./.github/workflows/patch-susfs-oz
+        env:
+          SUSFS_OZ_ENABLE: 'true'
+          SUSFS_OZ_MEM: 'true'
+          SUSFS_OZ_CPU: 'true'
+          SUSFS_OZ_STATFS: 'true'
+
       - name: 🔗 Patch for no-kprobe
         uses: ./.github/workflows/patch-no-kprobe
 
