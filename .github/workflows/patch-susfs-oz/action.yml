@@ -12,12 +12,18 @@ runs:
         set -euo pipefail
 
         declare -a selected=()
-        declare -A config=( [mem]=KSU_SUSFS_SPOOF_MEMINFO [cpu]=KSU_SUSFS_SPOOF_CPUINFO [statfs]=KSU_SUSFS_SPOOF_STATFS )
-        for feature in mem cpu statfs; do
+        declare -A config=(
+          [mem]=KSU_SUSFS_SPOOF_MEMINFO
+          [cpu]=KSU_SUSFS_SPOOF_CPUINFO
+          [statfs]=KSU_SUSFS_SPOOF_STATFS
+          [uptime]=KSU_SUSFS_OZ_UPTIME_TEST
+        )
+        for feature in mem cpu statfs uptime; do
           case "$feature" in
             mem) enabled="${SUSFS_OZ_MEM:-false}" ;;
             cpu) enabled="${SUSFS_OZ_CPU:-false}" ;;
             statfs) enabled="${SUSFS_OZ_STATFS:-false}" ;;
+            uptime) enabled="${SUSFS_OZ_UPTIME:-false}" ;;
           esac
           case "$enabled" in
             true) selected+=("$feature") ;;
@@ -86,7 +92,10 @@ runs:
         }
         for feature in "${selected[@]}"; do
           preflight "$kernel_root" "$patch_dir/kernel_${feature}.patch"
-          preflight "$bakasu_root" "$patch_dir/bakasu_${feature}.patch"
+
+          if [[ "$feature" != uptime ]]; then
+            preflight "$bakasu_root" "$patch_dir/bakasu_${feature}.patch"
+          fi
         done
 
         # All selected patches must pass preflight before any file is modified.
@@ -104,16 +113,11 @@ runs:
             printf '\n# CONFIG_%s is not set\n' "$symbol" >> "$defconfig"
           fi
         }
-        for feature in mem cpu statfs; do
+        for feature in mem cpu statfs uptime; do
           state=n
           for enabled_feature in "${selected[@]}"; do
             [[ "$enabled_feature" != "$feature" ]] || state=y
           done
           set_config "${config[$feature]}" "$state"
         done
-
-        if [[ "${SUSFS_OZ_UPTIME:-false}" == true ]]; then
-          set_config KSU_SUSFS_OZ_UPTIME_TEST y
-        fi
-
         echo '[+] SUSFS OZ patching completed.'
