@@ -14,7 +14,7 @@ runs:
 
             # Clean up any leftover directory before cloning
             rm -rf vpnhide
-            git clone --depth=1 https://github.com/soranerai/vpnhide_next_backend.git vpnhide
+            git clone --depth=1 https://github.com/omzsk/vpnhide_next_backend.git vpnhide
             chmod +x vpnhide/kpatch/scripts/apply.sh
 
             KVER="${{ env.KERNEL_VERSION }}"
